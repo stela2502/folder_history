@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FolderHistory
+Comment=Research folder history and provenance explorer
+Exec=folder-history
+Icon=folder-history
+Terminal=false
+Categories=Science;Utility;

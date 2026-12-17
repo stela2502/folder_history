@@ -1,0 +1,15 @@
+pkgname=folder-history
+pkgver=${FH_VERSION:?}
+pkgrel=1
+pkgdesc='Offline research folder history and provenance explorer'
+arch=('x86_64')
+url='https://github.com/stela2502/folder_history'
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'libglvnd' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'libxkbcommon' 'wayland' 'dbus')
+optdepends=('xdg-desktop-portal: native file dialogs')
+package() {
+  install -Dm755 "$startdir/dist/folder-history" "$pkgdir/usr/bin/folder-history"
+  install -Dm755 "$startdir/dist/folder-history-cli" "$pkgdir/usr/bin/folder-history-cli"
+  install -Dm644 "$startdir/packaging/folder-history.desktop" "$pkgdir/usr/share/applications/folder-history.desktop"
+  install -Dm644 "$startdir/packaging/folder-history.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/folder-history.svg"
+}
