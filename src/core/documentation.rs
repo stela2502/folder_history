@@ -344,7 +344,8 @@ pub fn repository_markdown() -> String {
     format!("<!-- {MARKER} -->\n\n# FolderHistory\n\nOffline desktop software for tracing research files to the scripts and notebooks that read or produce them.\n\n{INTRO}\n\n{HELP}\n\n## Developer notes\n\nThe Rust source contains the GUI, provenance scanner and batch CLI. Build and test with `cargo test -r` and `cargo build -r --bins`.\n\nBatch scan: `folder-history-cli sub-folders-of /path/to/NAS --resume --write-readme`.\n\nGenerate documentation for an already indexed archive: `folder-history-cli generate-readme /path/to/Researcher`.\n")
 }
 pub fn read_index(root: &Path) -> Result<(Vec<Artifact>, Vec<Relation>, Vec<Issue>)> {
-    let current = local_index_path(root);
+    let current = super::history_db::resolved_index_path(root)?;
+    let current = if current.is_file() { current } else { local_index_path(root) };
     let legacy = root.join(".folder-history/history.sqlite");
     let path = if current.is_file() { current } else { legacy };
     if !path.is_file() { bail!("No FolderHistory index found in {}", root.display()); }

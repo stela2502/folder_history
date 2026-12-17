@@ -294,6 +294,7 @@ impl App {
     // Only generate absent HTML; never touch README.md or replace existing HTML.
     fn ensure_missing_html(&mut self) {
         let Some(root) = self.root.as_ref() else { return; };
+        if self.db.as_ref().is_some_and(|db| db.is_local_fallback()) { return; }
         match folder_history::core::documentation::generate_missing_html(
             root, &self.artifacts, &self.relations, &self.issues,
         ) {
@@ -344,7 +345,7 @@ impl App {
         if self.scan_events.is_some() { return; }
         let Some(db) = &mut self.db else { return; };
         match db.publish() {
-            Ok(()) => self.status = "Published local SQLite snapshot to archive.".into(),
+            Ok(()) => self.status = format!("Saved SQLite snapshot to {}", db.archive_path().display()),
             Err(e) => self.status = format!("Publication failed: {e:#}"),
         }
     }
@@ -367,7 +368,7 @@ impl App {
         if view.status.starts_with("Database error:") {
             anyhow::bail!("{}", view.status);
         }
-        if generate_html {
+        if generate_html && !view.db.as_ref().is_some_and(|db| db.is_local_fallback()) {
             let _ = tx.send(ScanEvent::Progress("Generating missing documentation…".into()));
             view.ensure_missing_html();
         }
@@ -632,6 +633,9 @@ impl eframe::App for App {
             return;
         }
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            if self.db.as_ref().is_some_and(|db| db.is_local_fallback()) {
+                ui.label("Local index: analysis and corrections are saved outside the research folder.");
+            }
             ui.horizontal(|ui| {
                 ui.heading("FolderHistory");
                 if ui.add_enabled(self.scan_events.is_none() && self.open_events.is_none(), egui::Button::new("Analyze a folder")).clicked() {
@@ -1002,8 +1006,8 @@ impl eframe::App for App {
                         }
                     });
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(self.scan_events.is_none(), egui::Button::new("Publish index into archive")).clicked() { self.publish(); }
-                        if ui.button("Generate README.md + HTML").clicked() { self.export_readme(); }
+                        if ui.add_enabled(self.scan_events.is_none(), egui::Button::new("Save index")).clicked() { self.publish(); }
+                        if ui.add_enabled(!self.db.as_ref().is_some_and(|db| db.is_local_fallback()), egui::Button::new("Generate README.md + HTML")).clicked() { self.export_readme(); }
                     });
                     ui.separator();
                     ui.heading("Evidence");

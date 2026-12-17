@@ -453,20 +453,71 @@ pub fn probe_archive_write_access(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Stable, platform-native path hash (FNV-1a 64-bit). The stored path is
+/// checked before reuse, so a hash collision cannot silently mix archives.
+fn fallback_index(root: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize()?;
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        .context("No home directory available for local FolderHistory index")?;
+    let hash = root.as_os_str().as_encoded_bytes().iter().fold(0xcbf29ce484222325u64,
+        |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
+    Ok(PathBuf::from(home).join(".folder_history/databases")
+        .join(format!("{hash:016x}")).join("history.sqlite"))
+}
+
+fn register_fallback(root: &Path, index: &Path) -> Result<()> {
+    let parent = index.parent().context("Local index has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let path = root.canonicalize()?;
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let register = parent.join("source_path.txt");
+    use std::io::Write;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&register) {
+        Ok(mut file) => file.write_all(bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::ensure!(std::fs::read(&register)? == bytes, "Local index path hash collision: {}", register.display());
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+pub fn resolved_index_path(root: &Path) -> Result<PathBuf> {
+    let archive = local_index_path(root);
+    let fallback = fallback_index(root);
+    if let Ok(ref path) = fallback {
+        if path.is_file() || path.parent().is_some_and(|p| p.join("source_path.txt").is_file()) {
+            register_fallback(root, path)?;
+            return Ok(path.clone());
+        }
+    }
+    if probe_archive_write_access(root).is_ok() && (!archive.exists() || std::fs::OpenOptions::new().write(true).open(&archive).is_ok()) { return Ok(archive); }
+    let fallback = fallback?;
+    register_fallback(root, &fallback)?;
+    Ok(fallback)
+}
+
 // Copy only the canonical archive index into a local workspace. Never use
 // SQLite on the archive path, and never import a legacy database.
 // A missing archive is a new index, not a migration request.
 pub fn archive_working_copy(root: &Path) -> Result<(BatchWorkspace, PathBuf, PathBuf, bool)> {
-    let archive = local_index_path(root);
+    let archive = resolved_index_path(root)?;
+    let source = if archive.is_file() { archive.clone() } else { local_index_path(root) };
     let workspace = BatchWorkspace::new()?;
     let local = workspace.path.join("history.sqlite");
-    let exists = archive.is_file();
+    let exists = source.is_file();
     if exists {
         // A raw copy is safe only for a closed, single-file SQLite database.
         // A sidecar is not necessarily a lock: report exactly what we found.
-        ensure_no_sqlite_sidecars(&archive)?;
-        std::fs::copy(&archive, &local)
+        ensure_no_sqlite_sidecars(&source)?;
+        std::fs::copy(&source, &local)
             .with_context(|| format!("Copying archive index {} to local workspace", archive.display()))?;
+        let mut permissions = std::fs::metadata(&local)?.permissions();
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; permissions.set_mode(permissions.mode() | 0o600); }
+        #[cfg(not(unix))]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&local, permissions)?;
         let compatible = Connection::open_with_flags(&local, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .and_then(|db| db.query_row("PRAGMA user_version", [], |r| r.get::<_,i64>(0)))
             .is_ok_and(|version| version == INDEX_SCHEMA_VERSION);
@@ -526,9 +577,8 @@ pub struct HistoryDatabase {
 }
 
 impl HistoryDatabase {
-    pub fn open(root: &Path, require_existing: bool, check_writable: bool) -> Result<Self> {
+    pub fn open(root: &Path, require_existing: bool, _check_writable: bool) -> Result<Self> {
         if !root.is_dir() { anyhow::bail!("Folder does not exist: {}", root.display()); }
-        if check_writable { probe_archive_write_access(root)?; }
         let (workspace, local, archive, exists) = archive_working_copy(root)?;
         if require_existing && !exists {
             anyhow::bail!("No FolderHistory database found in .folder_history/history.sqlite");
@@ -545,11 +595,12 @@ impl HistoryDatabase {
     pub fn attach_worker(root: &Path, local: &Path) -> Result<Self> {
         let connection = Self::worker_connection(local)?;
         Ok(Self { connection, workspace: None, root: root.to_path_buf(),
-            local: local.to_path_buf(), archive: super::engine::local_index_path(root), published: false })
+            local: local.to_path_buf(), archive: resolved_index_path(root)?, published: false })
     }
 
     pub fn local_path(&self) -> &Path { &self.local }
     pub fn archive_path(&self) -> &Path { &self.archive }
+    pub fn is_local_fallback(&self) -> bool { self.archive != local_index_path(&self.root) }
     pub fn root(&self) -> &Path { &self.root }
 
     /// A separate local connection for worker threads. Never opens SQLite on NAS.
@@ -563,11 +614,22 @@ impl HistoryDatabase {
 
     /// Publish a consistent snapshot while the local connection remains open.
     pub fn publish(&mut self) -> Result<()> {
+        self.archive = resolved_index_path(&self.root)?;
         let snapshot = self.local.with_extension("publish-snapshot.sqlite");
         if snapshot.exists() { std::fs::remove_file(&snapshot)?; }
         let escaped = snapshot.to_string_lossy().replace('\'', "''");
         self.connection.execute_batch(&format!("VACUUM INTO '{escaped}'"))?;
-        match publish_archive_snapshot(&snapshot, &self.archive) {
+        let mut result = publish_archive_snapshot(&snapshot, &self.archive);
+        if result.is_err() && !self.is_local_fallback() && resolved_index_path(&self.root).is_ok_and(|p| p != self.archive) {
+            result = (|| {
+                let fallback = fallback_index(&self.root)?;
+                register_fallback(&self.root, &fallback)?;
+                publish_archive_snapshot(&snapshot, &fallback)?;
+                self.archive = fallback;
+                Ok(())
+            })();
+        }
+        match result {
             Ok(()) => {
                 self.published = true;
                 let _ = std::fs::remove_file(&snapshot);
@@ -913,7 +975,7 @@ pub fn batch_finished_path(db_path: &Path) -> PathBuf {
 pub fn batch_scan_folder(root: &Path, rescan: bool) -> Result<String> {
     if !root.is_dir() { anyhow::bail!("Not a directory: {}", root.display()); }
     let root = root.canonicalize()?;
-    let db_path = local_index_path(&root);
+    let db_path = resolved_index_path(&root)?;
     let finished = batch_finished_path(&db_path);
     if db_path.is_file() && finished.is_file() && !rescan {
         let current_marker = std::fs::read_to_string(&finished).ok()
@@ -925,7 +987,6 @@ pub fn batch_scan_folder(root: &Path, rescan: bool) -> Result<String> {
             return Ok(format!("SKIP completed project index: {}", db_path.display()));
         }
     }
-    if let Some(parent) = db_path.parent() { std::fs::create_dir_all(parent)?; }
 
     let mut database = HistoryDatabase::open(&root, false, true)?;
     let cancel = AtomicBool::new(false);
@@ -940,6 +1001,9 @@ pub fn batch_scan_folder(root: &Path, rescan: bool) -> Result<String> {
     // Invalidate the old completion marker before replacing the archive.
     if finished.exists() { std::fs::remove_file(&finished)?; }
     database.publish()?;
+    let db_path = database.archive_path().to_path_buf();
+    let finished = batch_finished_path(&db_path);
+    if finished.exists() { std::fs::remove_file(&finished)?; }
     let marker = format!("schema_version={INDEX_SCHEMA_VERSION}\ncompleted_unix={}\nfiles={}\nsteps={}\nlinks={}\n",
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
         result.files, result.steps, result.links);

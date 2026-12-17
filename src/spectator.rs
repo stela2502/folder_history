@@ -65,7 +65,7 @@ fn relationship_badge(ui: &mut egui::Ui, shape: RelationshipShape, count: usize,
     let (rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
     let center = rect.center();
     let fill = if count > 0 { color } else { egui::Color32::TRANSPARENT };
-    let stroke = egui::Stroke::new(1.5, if count > 0 { color } else { egui::Color32::GRAY });
+    let stroke = egui::Stroke::new(1.5_f32, if count > 0 { color } else { egui::Color32::GRAY });
     let painter = ui.painter();
     match shape {
         RelationshipShape::Raw => { painter.circle(center, 5.0, fill, stroke); }
